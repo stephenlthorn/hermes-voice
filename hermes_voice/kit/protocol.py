@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 from dataclasses import dataclass
+from typing import cast
 
 _EPOCH_PREFIX = struct.Struct("<I")
 
@@ -29,17 +30,62 @@ class Mute:
 
 
 @dataclass(frozen=True)
+class ListChats:
+    query: str = ""
+    limit: int = 100
+
+
+@dataclass(frozen=True)
+class ListTopics:
+    query: str = ""
+    limit: int = 100
+
+
+@dataclass(frozen=True)
+class SelectTopic:
+    topic_id: int
+    history_limit: int = 50
+
+
+@dataclass(frozen=True)
 class Cancel:
     pass
 
 
-ClientMsg = Hello | SelectChat | Mute | Cancel
+ClientMsg = Hello | SelectChat | ListChats | ListTopics | SelectTopic | Mute | Cancel
 
 
 @dataclass(frozen=True)
 class Ready:
     chats: tuple[dict[str, str], ...]
     active_chat: str | None
+
+
+@dataclass(frozen=True)
+class MuteState:
+    on: bool
+    source: str
+
+
+@dataclass(frozen=True)
+class Chats:
+    items: tuple[dict[str, object], ...]
+
+
+@dataclass(frozen=True)
+class Topics:
+    items: tuple[dict[str, object], ...]
+
+
+@dataclass(frozen=True)
+class TopicSelected:
+    topic_id: int | None
+
+
+@dataclass(frozen=True)
+class TopicHistory:
+    topic_id: int
+    messages: tuple[dict[str, object], ...]
 
 
 @dataclass(frozen=True)
@@ -69,6 +115,7 @@ class SpeakStart:
 @dataclass(frozen=True)
 class SpeakStop:
     epoch: int
+    flush: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,13 +123,49 @@ class ErrorMsg:
     message: str
 
 
-ServerMsg = Ready | StateMsg | Transcript | AgentText | SpeakStart | SpeakStop | ErrorMsg
+ServerMsg = (
+    Ready
+    | MuteState
+    | Chats
+    | Topics
+    | TopicSelected
+    | TopicHistory
+    | StateMsg
+    | Transcript
+    | AgentText
+    | SpeakStart
+    | SpeakStop
+    | ErrorMsg
+)
 
 
 def _require(obj: dict[str, object], field: str, kind: type) -> object:
     value = obj.get(field)
     if not isinstance(value, kind) or (kind is not bool and isinstance(value, bool)):
         raise ProtocolError(f"field {field!r} must be {kind.__name__}")
+    return value
+
+
+def _optional_int(
+    obj: dict[str, object],
+    field: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    value = obj.get(field, default)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ProtocolError(f"field {field!r} must be int")
+    if not minimum <= value <= maximum:
+        raise ProtocolError(f"field {field!r} must be between {minimum} and {maximum}")
+    return value
+
+
+def _optional_str(obj: dict[str, object], field: str, *, default: str = "") -> str:
+    value = obj.get(field, default)
+    if not isinstance(value, str):
+        raise ProtocolError(f"field {field!r} must be str")
     return value
 
 
@@ -98,6 +181,42 @@ def decode_client_text(raw: str) -> ClientMsg:
             return Hello(token=str(_require(obj, "token", str)))
         case "select_chat":
             return SelectChat(chat_key=str(_require(obj, "chat_key", str)))
+        case "list_chats":
+            return ListChats(
+                query=_optional_str(obj, "query").strip(),
+                limit=_optional_int(
+                    obj,
+                    "limit",
+                    default=100,
+                    minimum=1,
+                    maximum=500,
+                ),
+            )
+        case "list_topics":
+            return ListTopics(
+                query=_optional_str(obj, "query").strip(),
+                limit=_optional_int(
+                    obj,
+                    "limit",
+                    default=100,
+                    minimum=1,
+                    maximum=100,
+                ),
+            )
+        case "select_topic":
+            topic_id = cast(int, _require(obj, "topic_id", int))
+            if topic_id <= 0:
+                raise ProtocolError("field 'topic_id' must be a positive integer")
+            return SelectTopic(
+                topic_id=topic_id,
+                history_limit=_optional_int(
+                    obj,
+                    "history_limit",
+                    default=50,
+                    minimum=1,
+                    maximum=100,
+                ),
+            )
         case "mute":
             return Mute(on=bool(_require(obj, "on", bool)))
         case "cancel":
@@ -111,6 +230,20 @@ def encode_server_msg(msg: ServerMsg) -> str:
     match msg:
         case Ready(chats=chats, active_chat=active_chat):
             body = {"type": "ready", "chats": list(chats), "active_chat": active_chat}
+        case Chats(items=items):
+            body = {"type": "chats", "chats": list(items)}
+        case MuteState(on=on, source=source):
+            body = {"type": "mute_state", "on": on, "source": source}
+        case Topics(items=items):
+            body = {"type": "topics", "topics": list(items)}
+        case TopicSelected(topic_id=topic_id):
+            body = {"type": "topic_selected", "topic_id": topic_id}
+        case TopicHistory(topic_id=topic_id, messages=messages):
+            body = {
+                "type": "topic_history",
+                "topic_id": topic_id,
+                "messages": list(messages),
+            }
         case StateMsg(name=name):
             body = {"type": "state", "name": name}
         case Transcript(role=role, text=text, final=final):
@@ -119,8 +252,8 @@ def encode_server_msg(msg: ServerMsg) -> str:
             body = {"type": "agent_text", "text": text, "message_id": message_id}
         case SpeakStart(epoch=epoch, sample_rate=sample_rate):
             body = {"type": "speak_start", "epoch": epoch, "sample_rate": sample_rate}
-        case SpeakStop(epoch=epoch):
-            body = {"type": "speak_stop", "epoch": epoch}
+        case SpeakStop(epoch=epoch, flush=flush):
+            body = {"type": "speak_stop", "epoch": epoch, "flush": flush}
         case ErrorMsg(message=message):
             body = {"type": "error", "message": message}
     return json.dumps(body)
